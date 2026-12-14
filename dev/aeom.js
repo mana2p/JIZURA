@@ -312,7 +312,7 @@ class Prop {
     if (this.kind !== 'prop') throw new Error(`cannot setValue on group ${this.matchName}`);
     const r = this._range();
     if (r && typeof v === 'number' && (v < r[0] - 1e-9 || v > r[1] + 1e-9)) throw new Error(`After Effects error: value ${v} out of range ${r[0]}..${r[1]} for ${this.parentProperty.matchName} #${this._effectParam} (${this.name})`);
-    this._v = this._check(v); if (this.keys.length) this.problem(`setValue on keyframed ${this.name}`);
+    this._v = this._check(v); this._set = true; if (this.keys.length) this.problem(`setValue on keyframed ${this.name}`);
   }
   get value() {
     if (this.kind !== 'prop') return undefined;
@@ -322,7 +322,7 @@ class Prop {
   }
   valueAtTime(t) { return this.env.staticValueAt ? this.env.staticValueAt(this, t) : this.value; }
   setValueAtTime(t, v) {
-    v = this._check(v);
+    v = this._check(v); this._set = true;
     const i = this.keys.findIndex(k => Math.abs(k.t - t) < 1e-6);
     const k = { t, v, inI: 'linear', outI: 'linear' };
     if (i >= 0) this.keys[i] = k; else { this.keys.push(k); this.keys.sort((a, b) => a.t - b.t); }
@@ -346,7 +346,7 @@ class Prop {
       const m = /\((\d+):(\d+)\)/.exec(err), ln = m ? s.split('\n')[+m[1] - 1] || '' : '', col = m ? +m[2] : 0;
       this.env.stats.exprErrors.push(`${this.name}: ${err}\n    …${ln.slice(Math.max(0, col - 120), col)}⟦${ln.slice(col, col + 60)}⟧`);
     }
-    this._expr = s;
+    this._expr = s; this._set = true;
   }
   get expression() { return this._expr; }
   get expressionError() { return ''; }
@@ -364,7 +364,7 @@ function checkSyntax(s) {
 }
 function cloneProp(src, parent) {
   const c = new Prop(src.matchName, parent, src.env, src.kind);
-  c.name = src.name; c._v = deep(src._v); c._expr = src._expr; c.expressionEnabled = src.expressionEnabled; c.enabled = src.enabled;
+  c.name = src.name; c._v = deep(src._v); c._expr = src._expr; c._set = src._set; c.expressionEnabled = src.expressionEnabled; c.enabled = src.enabled;
   c.keys = src.keys.map(k => Object.assign({}, k, { v: deep(k.v) }));
   c._isEffect = src._isEffect; c._effectParam = src._effectParam; c.maskMode = src.maskMode; c.inverted = src.inverted;
   c.children = src.children.map(ch => cloneProp(ch, c));
@@ -451,6 +451,14 @@ class Layer extends Prop {
   moveBefore(o) { const a = this.comp._layers; const i = a.indexOf(this); if (i >= 0) a.splice(i, 1); a.splice(Math.max(0, a.indexOf(o)), 0, this); }
   moveAfter(o) { const a = this.comp._layers; const i = a.indexOf(this); if (i >= 0) a.splice(i, 1); a.splice(a.indexOf(o) + 1, 0, this); }
   remove() { const a = this.comp._layers; const i = a.indexOf(this); if (i >= 0) a.splice(i, 1); }
+  replaceSource(item, fixExpr) {
+    if (!item) throw new Error('replaceSource(undefined)');
+    this.source = item;
+    if (this._bounded) {
+      this._in = Math.max(this._in, this._startTime);
+      this._out = Math.min(this._out, this._startTime + item.duration);
+    }
+  }
   get hasVideo() { return this.kindName !== 'Null' && !(this.source && this.source.audioOnly); } get hasAudio() { return !!(this.source && this.source.hasAudio); }
   applyPreset() { throw new Error('applyPreset is not available in JIZURA'); }
   openInViewer() {}
@@ -484,8 +492,8 @@ class Comp {
   constructor(env, name, w, h, pa, d, fps) {
     if (!(w >= 4 && h >= 4 && w <= 30000 && h <= 30000 && d > 0 && fps > 0)) throw new Error(`bad comp ${name} ${w}x${h} d=${d} fps=${fps}`);
     if (Math.round(w) !== w || Math.round(h) !== h) env.stats.problems.push(`comp size must be integers: ${w}x${h}`);
-    this.env = env; this.name = name; this.width = w; this.height = h; this.pixelAspect = pa; this.duration = d; this.frameRate = fps; this._layers = []; env.stats.comps++;
-    this.bgColor = [0, 0, 0]; this.workAreaStart = 0; this.workAreaDuration = d; this.parentFolder = null; this.typeName = 'Composition';
+    this.env = env; this._name = name; this.width = w; this.height = h; this.pixelAspect = pa; this.duration = d; this.frameRate = fps; this._layers = []; env.stats.comps++;
+    this.bgColor = [0, 0, 0]; this.workAreaStart = 0; this.workAreaDuration = d; this.parentFolder = null; this.typeName = 'Composition'; this.time = 0;
     this.id = env.nextId = (env.nextId || 0) + 1; this.selectedLayers = [];
     const self = this;
     const add = (L) => { self._layers.unshift(L); return L; };
@@ -525,16 +533,39 @@ class Comp {
     for (const L of this._layers) if (L._parent) map.get(L)._parent = map.get(L._parent) || null;
     return c;
   }
+  get name() { if (this._dead) throw new Error('Object is invalid'); return this._name; }
+  set name(v) { if (this._dead) throw new Error('Object is invalid'); this._name = String(v); }
   openInViewer() {}
+  remove() {
+    this._dead = true;
+    const ci = this.env.comps.indexOf(this); if (ci >= 0) this.env.comps.splice(ci, 1);
+    if (this.env._items) { const ii = this.env._items.indexOf(this); if (ii >= 0) this.env._items.splice(ii, 1); }
+  }
 }
 function makeEnv(opts) {
   opts = opts || {};
   const env = { stats: makeStats(), comps: [], measureRect: opts.measureRect || null, staticValueAt: opts.staticValueAt || null, refCheck: opts.refCheck !== false };
   const items = [];
+  env._items = items;
   const project = {
     items: {
       addComp(...a) { const c = new Comp(env, ...a); env.comps.push(c); items.push(c); return c; },
-      addFolder(n) { const f = { name: n, typeName: 'Folder', items: [] }; items.push(f); return f; },
+      addFolder(n) {
+        const f = {
+          _name: n, _dead: false, id: env.nextId = (env.nextId || 0) + 1, typeName: 'Folder', parentFolder: null,
+          get name() { if (this._dead) throw new Error('Object is invalid'); return this._name; },
+          set name(v) { if (this._dead) throw new Error('Object is invalid'); this._name = String(v); },
+          remove() {
+            this._dead = true;
+            for (const it of items.slice()) if (it !== this && it.parentFolder === this) {
+              if (typeof it.remove === 'function') it.remove();
+              else { const k = items.indexOf(it); if (k >= 0) items.splice(k, 1); }
+            }
+            const fi = items.indexOf(this); if (fi >= 0) items.splice(fi, 1);
+          },
+        };
+        items.push(f); return f;
+      },
       get length() { return items.length; },
     },
     // test hook (not AE API): an imported audio file
@@ -559,5 +590,28 @@ function makeEnv(opts) {
   env.ctx = ctx; env.app = app;
   return env;
 }
-return { makeEnv, EFFECTS, DEFAULTS, GROUPS, INDEXED, Shape, TextDocument, Layer, Comp, Prop, BlendingMode, TrackMatteType, KeyframeInterpolationType, ParagraphJustification, MaskMode };
+// In real After Effects, ADBE Geometry2 Skew Axis 0° is vertical shear (y' = y + tan(skew)*x) and 90° is horizontal shear
+// (x' = x - tan(skew)*y), 90° rotated from ADBE Vector Skew Axis (where 0° is horizontal shear). Any Geometry2 effect that
+// sets Skew (#6) must explicitly set Skew Axis (#7) so it never silently defaults to vertical shear.
+function checkGeometrySkew(env) {
+  for (const c of env.comps) for (const L of c._layers) {
+    const ep = L.children.find(x => x.matchName === 'ADBE Effect Parade');
+    if (!ep) continue;
+    for (const fx of ep.children) if (fx.matchName === 'ADBE Geometry2') {
+      const sk = fx.children[5], ax = fx.children[6];
+      if ((sk._v !== 0 || sk.keys.length > 0 || sk._expr) && !ax._set)
+        env.stats.problems.push(`ADBE Geometry2 "${fx.name}" on "${L.name}" sets Skew without explicitly setting Skew Axis`);
+    }
+  }
+}
+function vectorSkewMatrix(skewDeg, axisDeg) {
+  const th = (skewDeg || 0) * Math.PI / 180, al = (axisDeg || 0) * Math.PI / 180;
+  const c = Math.cos(al), s = Math.sin(al), k = -Math.tan(th);
+  // R(al) * [1, k; 0, 1] * R(-al)
+  return { a: 1 - k * s * c, b: -k * s * s, c: k * c * c, d: 1 + k * s * c };
+}
+function geometry2SkewMatrix(skewDeg, axisDeg) {
+  return vectorSkewMatrix(skewDeg, (axisDeg || 0) - 90);
+}
+return { makeEnv, checkGeometrySkew, vectorSkewMatrix, geometry2SkewMatrix, EFFECTS, DEFAULTS, GROUPS, INDEXED, Shape, TextDocument, Layer, Comp, Prop, BlendingMode, TrackMatteType, KeyframeInterpolationType, ParagraphJustification, MaskMode };
 });

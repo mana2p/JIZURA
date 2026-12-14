@@ -176,6 +176,8 @@ class Renderer {
     const step = Math.floor(tq / clock + 1e-6);
     const beatInfo = plan.beats && plan.beats.length ? beatAt(plan.beats, tq) : null;
     const energy = plan.energy ? plan.energy[Math.min(plan.energy.length - 1, Math.max(0, Math.floor(t * plan.energyRate)))] : null;
+    // 透過PNG 前景／後景 (opt.layer): 'back' = background graphic + the decorations behind the lyrics, 'front' = the rest
+    const layer = opt.transparent ? opt.layer || null : null;
     // ---------- background media (image/photo) ----------
     if ((!opt.transparent || layer === 'back') && !key && plan.media && plan.media.bg) {
       ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -183,8 +185,6 @@ class Renderer {
       ctx.restore();
     }
     // ---------- background graphic (per line) ----------
-    // 透過PNG 前景／後景 (opt.layer): 'back' = background graphic + the decorations behind the lyrics, 'front' = the rest
-    const layer = opt.transparent ? opt.layer || null : null;
     const mStart = mainCut ? (mainCut.drawStart != null ? mainCut.drawStart : mainCut.start) : 0;
     if ((!opt.transparent || layer === 'back') && !key && mainCut && mainCut.bg && mainCut.bg !== 'none' && J.BG[mainCut.bg]) {
       const env = this.makeEnv(ctx, plan, mainCut, sc, { pass: 'main', t: tq, lt: tq - mStart, ltb: tq - mStart, step, scale, allowFilter, energy, beat: beatInfo, bgOnly: true });
@@ -306,6 +306,20 @@ class Renderer {
     // ---------- post ----------
     if (!opt.noPost) this.post(ctx, plan, t, tq, step, sc, scale, opt, allowFilter);
     if (key && !opt.noPost) this.keyFinish(ctx, key, opt);
+    if (!opt.noPost && plan.fadeOut && plan.fadeOut.video > 0) this.fadeFinish(ctx, plan, t, key, opt);
+  }
+
+  fadeFinish(ctx, plan, t, key, opt) {
+    const fv = plan.fadeOut.video, endT = opt.fadeEnd != null ? opt.fadeEnd : plan.duration;
+    if (!(fv > 0) || t <= endT - fv) return;
+    const u = J.clamp((t - (endT - fv)) / fv, 0, 1), a = u * u * (3 - 2 * u);
+    if (a <= 0.001) return;
+    const cw = ctx.canvas.width, ch = ctx.canvas.height;
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.filter = 'none'; ctx.globalAlpha = a;
+    if (opt.transparent) { ctx.globalCompositeOperation = 'destination-out'; ctx.fillStyle = '#000000'; }
+    else { ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = key === 'green' ? J.KEY_BG.green : '#000000'; }
+    ctx.fillRect(0, 0, cw, ch);
+    ctx.restore();
   }
 
   /* 合成用の背景: make the finished frame monochrome (white text + effects only) and put it on the key colour.

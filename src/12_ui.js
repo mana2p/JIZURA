@@ -18,7 +18,7 @@ const ICON = {
   trash: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5h11M5.5 4.5V3a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.5M4 4.5l.8 9a1.5 1.5 0 0 0 1.5 1.5h3.4a1.5 1.5 0 0 0 1.5-1.5l.8-9M6.5 7.5v4.5M9.5 7.5v4.5"/></svg>',
 };
 
-const S = { project: null, plan: null, audio: null, renderer: new J.Renderer(), playing: false, t: 0, t0: 0, loop: 'all', loopHold: null, need: true, exporting: null, tap: null, slow: false, lineEls: [], curLine: -2 };
+const S = { project: null, plan: null, audio: null, renderer: new J.Renderer(), playing: false, t: 0, t0: 0, loop: 'all', loopHold: null, need: true, exporting: null, tap: null, slow: false, lineEls: [], titleEl: null, selLines: new Set(), lastSelLine: -1, copyKind: 'motion', copyScope: 'part', curLine: -2 };
 const LOOP_CYCLE = ['all', 'line', 'cut', false];
 const LOOP_COPY = {
   all:  { ja: 'ループ', en: 'Loop', titleJa: '全体を繰り返し', titleEn: 'Loop the whole piece' },
@@ -86,8 +86,10 @@ const AP = {
   stop() { if (this.src) { try { this.src.stop(); } catch (e) {} try { this.src.disconnect(); } catch (e) {} this.src = null; } },
   time() { return this.ctx ? this.base + (this.ctx.currentTime - this.startAt) * this.rate : 0; },
   /* preview volume only (exports keep the original level) */
+  fade: 1,
   setVol(v, muted) { if (v != null) this.vol = Math.max(0, Math.min(1, v)); if (muted != null) this.muted = !!muted; this.applyVol(); },
-  applyVol() { if (!this.gain) return; const v = this.muted ? 0 : this.vol * this.vol; try { this.gain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015); } catch (e) { this.gain.gain.value = v; } },
+  setFade(f) { const nf = Math.max(0, Math.min(1, f == null ? 1 : f)); if (Math.abs(nf - this.fade) > 0.004) { this.fade = nf; this.applyVol(); } },
+  applyVol() { if (!this.gain) return; const v = (this.muted ? 0 : this.vol * this.vol) * (this.fade ?? 1); try { this.gain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015); } catch (e) { this.gain.gain.value = v; } },
 };
 /* プレビュー音量: remembered per browser */
 function initVolume() {
@@ -108,6 +110,10 @@ function mergeProject(p) {
   const o = Object.assign(d, p || {});
   o.fx = Object.assign(J.defaultProject().fx, (p && p.fx) || {});
   o.timing = Object.assign(J.defaultProject().timing, (p && p.timing) || {});
+  o.fadeOut = {
+    video: J.clamp(parseFloat(p && p.fadeOut && p.fadeOut.video) || 0, 0, 15),
+    audio: J.clamp(parseFloat(p && p.fadeOut && p.fadeOut.audio) || 0, 0, 15),
+  };
   const en = J.defaultProject().enabled;
   for (const g of Object.keys(en)) en[g] = Object.assign(en[g], ((p && p.enabled) || {})[g] || {});
   o.enabled = en;
@@ -252,6 +258,78 @@ function sizeViewport() {
   c.style.width = cssW + 'px'; c.style.height = cssH + 'px';
   S.need = true;
 }
+// preview only: reference image / video underlay or character overlay (never in exports)
+const REF = { url: '', name: '', kind: '', el: null, w: 0, h: 0, ready: false, show: true, mode: 'back', opacity: 0.75, buf: null };
+function syncRefUI() {
+  const has = REF.ready;
+  document.querySelectorAll('.ref-name').forEach(el => { el.textContent = has ? REF.name : '確認用（書き出しには入りません）'; el.title = has ? REF.name : ''; });
+  document.querySelectorAll('.ref-clear,.ref-opts').forEach(el => { el.hidden = !has; });
+  document.querySelectorAll('.ref-show').forEach(el => { el.checked = REF.show; });
+  document.querySelectorAll('.ref-mode').forEach(el => { el.value = REF.mode; });
+  document.querySelectorAll('.ref-alpha').forEach(el => { el.value = String(Math.round(REF.opacity * 100)); });
+}
+function syncRefVideo(forceSeek) {
+  if (!REF.ready || REF.kind !== 'video' || !REF.el) return;
+  const v = REF.el, dur = v.duration;
+  const target = dur > 0 && isFinite(dur) ? (S.t % dur + dur) % dur : Math.max(0, S.t);
+  try { v.playbackRate = playRate(); } catch (e) {}
+  if (S.playing && REF.show) {
+    if (forceSeek || Math.abs((v.currentTime || 0) - target) > 0.22) { try { v.currentTime = target; } catch (e) {} }
+    if (v.paused) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
+  } else {
+    if (!v.paused) { try { v.pause(); } catch (e) {} }
+    if (forceSeek || Math.abs((v.currentTime || 0) - target) > 0.04) { try { v.currentTime = target; } catch (e) {} }
+  }
+}
+function clearRefMedia(silent) {
+  if (REF.kind === 'video' && REF.el) { try { REF.el.pause(); REF.el.removeAttribute('src'); REF.el.load(); } catch (e) {} }
+  if (REF.url) { try { URL.revokeObjectURL(REF.url); } catch (e) {} }
+  REF.url = ''; REF.name = ''; REF.kind = ''; REF.el = null; REF.w = 0; REF.h = 0; REF.ready = false;
+  document.querySelectorAll('.ref-file').forEach(el => { el.value = ''; });
+  syncRefUI(); S.need = true;
+  if (!silent) toast('下敷きを消しました');
+}
+function loadRefFile(f) {
+  if (!f) return;
+  const isVid = /^video\//i.test(f.type || '') || /\.(mp4|webm|mov|m4v)$/i.test(f.name || '');
+  clearRefMedia(true);
+  const url = URL.createObjectURL(f);
+  REF.url = url; REF.name = f.name || ''; REF.kind = isVid ? 'video' : 'image';
+  if (isVid) {
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    v.addEventListener('loadeddata', () => {
+      if (REF.url !== url) return;
+      REF.w = v.videoWidth || 1280; REF.h = v.videoHeight || 720; REF.el = v; REF.ready = true;
+      syncRefUI(); syncRefVideo(true); S.need = true;
+      toast(`下敷きを読み込みました：${f.name}（書き出しには入りません）`);
+    }, { once: true });
+    v.addEventListener('seeked', () => { if (REF.url === url) S.need = true; });
+    v.addEventListener('error', () => { if (REF.url === url) { clearRefMedia(true); toast('この画像・動画は読み込めませんでした'); } }, { once: true });
+    v.src = url; v.load();
+  } else {
+    const img = new Image();
+    img.onload = () => {
+      if (REF.url !== url) return;
+      REF.w = img.naturalWidth || img.width || 1280; REF.h = img.naturalHeight || img.height || 720; REF.el = img; REF.ready = true;
+      syncRefUI(); S.need = true;
+      toast(`下敷きを読み込みました：${f.name}（書き出しには入りません）`);
+    };
+    img.onerror = () => { if (REF.url === url) { clearRefMedia(true); toast('この画像・動画は読み込めませんでした'); } };
+    img.src = url;
+  }
+}
+function drawRefMedia(ctx, cw, ch) {
+  if (!REF.ready || !REF.show || !REF.el || !(REF.w > 0 && REF.h > 0)) return;
+  const s = Math.min(cw / REF.w, ch / REF.h), dw = REF.w * s, dh = REF.h * s;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = REF.opacity;
+  try { ctx.drawImage(REF.el, (cw - dw) / 2, (ch - dh) / 2, dw, dh); } catch (e) {}
+  ctx.restore();
+}
+
 // preview only: dotted outline of the centre that 中央を空ける keeps free (never in exports)
 function drawCenterGuide(ctx, k) {
   const P = S.plan, z = P.zones; if (!z) return;
@@ -264,7 +342,21 @@ function drawCenterGuide(ctx, k) {
 function draw() {
   const c = $('view'), ctx = c.getContext('2d');
   const t0 = performance.now();
-  S.renderer.frame(ctx, S.plan, S.t, { scale: c.width / S.plan.W, fast: S.playing && S.slow });
+  const useRef = REF.ready && REF.show && REF.el;
+  if (useRef && REF.kind === 'video') syncRefVideo(false);
+  if (useRef && REF.mode === 'back') {
+    const B = REF.buf || (REF.buf = document.createElement('canvas'));
+    if (B.width !== c.width || B.height !== c.height) { B.width = c.width; B.height = c.height; }
+    S.renderer.frame(B.getContext('2d'), S.plan, S.t, { scale: c.width / S.plan.W, fast: S.playing && S.slow, transparent: true });
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#0a0a0c'; ctx.fillRect(0, 0, c.width, c.height);
+    drawRefMedia(ctx, c.width, c.height);
+    ctx.drawImage(B, 0, 0);
+    ctx.restore();
+  } else {
+    S.renderer.frame(ctx, S.plan, S.t, { scale: c.width / S.plan.W, fast: S.playing && S.slow });
+    if (useRef) drawRefMedia(ctx, c.width, c.height);
+  }
   if (S.plan.centerFree) drawCenterGuide(ctx, c.width / S.plan.W);
   const dt = performance.now() - t0;
   S.slow = S.playing ? (dt > 30 ? true : dt < 14 ? false : S.slow) : false;
@@ -281,6 +373,8 @@ function tick(now) {
       if (S.loop && !S.tap) { seek(range.start); t = range.start; }
       else { pause(); t = Math.min(t, S.plan.duration - 1e-3); if (S.tap) stopTap(); }
     }
+    const fa = !S.tap && S.plan && S.plan.fadeOut ? S.plan.fadeOut.audio || 0 : 0;
+    AP.setFade(fa > 0 && t > S.plan.duration - fa ? (S.plan.duration - t) / fa : 1);
     S.t = t; S.need = true;
     followTlPlayhead();
   }
@@ -302,16 +396,17 @@ function play() {
   refreshLoopHold();
   if (S.audio) AP.play(S.audio.buffer, S.t, playRate());
   else S.t0 = performance.now() - S.t * 1000 / playRate();
-  S.playing = true; $('btnPlay').textContent = '❚❚'; $('btnPlay').setAttribute('aria-label', '一時停止');
+  S.playing = true; syncRefVideo(true); $('btnPlay').textContent = '❚❚'; $('btnPlay').setAttribute('aria-label', '一時停止');
 }
 function pause() {
-  S.playing = false; AP.stop();
+  S.playing = false; AP.stop(); AP.setFade(1); syncRefVideo(false);
   $('btnPlay').textContent = '▶'; $('btnPlay').setAttribute('aria-label', '再生'); S.need = true;
 }
 function seek(t) {
   S.t = J.clamp(t, 0, Math.max(0, S.plan.duration - 1e-3));
   if (S.audio) { if (S.playing) AP.play(S.audio.buffer, S.t, playRate()); }
   else S.t0 = performance.now() - S.t * 1000 / playRate();
+  syncRefVideo(true);
   refreshLoopHold();
   S.need = true;
 }
@@ -319,7 +414,10 @@ function seek(t) {
 /* ---------------- timeline ---------------- */
 // zoomable view: [TL.off, TL.off + D / TL.z] seconds; line starts are draggable handles in the top band
 const layoutHue = k => (J.LAYOUT_ORDER.indexOf(k) * 37 + 30) % 360;
-const TL = { z: 1, off: 0, hover: -1, drag: -1 };
+const TL = { z: 1, off: 0, hover: -1, drag: -1, hoverCut: null, dragCut: null };
+function lyricLineCuts(li) {
+  return S.plan.cuts.filter(c => c.line === li && J.LAYOUTS[c.layout] && !J.LAYOUTS[c.layout].special);
+}
 function tlView() {
   const D = Math.max(0.001, S.plan.duration), vd = D / TL.z;
   TL.off = J.clamp(TL.off, 0, Math.max(0, D - vd));
@@ -343,7 +441,7 @@ function drawTimeline() {
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
   let { D, vd, off } = tlView();
   // follow the playhead while playing (zoomed in)
-  if (TL.z > 1 && S.playing && TL.drag < 0 && (S.t < off || S.t > off + vd * 0.92)) { TL.off = S.t - vd * 0.1; ({ D, vd, off } = tlView()); }
+  if (TL.z > 1 && S.playing && TL.drag < 0 && !TL.dragCut && (S.t < off || S.t > off + vd * 0.92)) { TL.off = S.t - vd * 0.1; ({ D, vd, off } = tlView()); }
   const x = c.getContext('2d'), X = t => (t - off) / vd * w, T = px => off + px / w * vd;
   x.fillStyle = '#131316'; x.fillRect(0, 0, w, h);
   if (S.audio && S.audio.peaks) {
@@ -372,6 +470,25 @@ function drawTimeline() {
     if (cln && !cln.interlude) {
       const dur = Math.max(0.05, cln.end - cln.start), chars = [...(cln.text || '').replace(/\s/g, '')].length;
       if (chars >= 3 && chars / dur >= 8.0) { x.fillStyle = '#ff5a6a'; x.fillRect(x0, top, Math.max(1, x1 - x0 - 1), 2 * dpr); }
+    }
+  }
+  // intra-line cut boundary handles (k >= 1): draggable inside the cut band without moving the line's start/end
+  const OV = S.project.overrides || {};
+  for (const ln of S.plan.lines) {
+    if (ln.interlude) continue;
+    const lc = lyricLineCuts(ln.index), ct = (OV[ln.index] && OV[ln.index].cutTime) || {};
+    for (let k = 1; k < lc.length; k++) {
+      const cx = X(lc[k].start);
+      if (cx < -10 * dpr || cx > w + 10 * dpr) continue;
+      const act = (TL.dragCut && TL.dragCut.line === ln.index && TL.dragCut.k === k) || (TL.hoverCut && TL.hoverCut.line === ln.index && TL.hoverCut.k === k);
+      const man = ct[k] != null;
+      if (act || man) {
+        x.fillStyle = act ? '#f5a50c' : '#6fb7c8';
+        x.fillRect(cx - dpr, top, 2.5 * dpr, bot - top);
+      }
+      const my = (top + bot) * 0.5, r2 = (act ? 4.2 : 3) * dpr;
+      x.fillStyle = act ? '#f5a50c' : man ? '#6fb7c8' : 'rgba(236,231,225,0.65)';
+      x.beginPath(); x.moveTo(cx, my - r2); x.lineTo(cx + r2, my); x.lineTo(cx, my + r2); x.lineTo(cx - r2, my); x.closePath(); x.fill();
     }
   }
   x.font = `${10 * dpr}px monospace`;
@@ -405,10 +522,45 @@ function timelineSeek(ev) { seek(tlTime(ev)); }
 /* the line whose start handle is under the pointer (top band, ±7px) */
 function tlHandleAt(ev) {
   const c = $('timeline'), r = c.getBoundingClientRect(), { vd, off } = tlView();
-  if (ev.clientY - r.top > r.height * 0.45) return -1;
+  if (ev.clientY - r.top > r.height * 0.35) return -1;
   let best = -1, bd = 8;
   for (const ln of S.plan.lines) { const d = Math.abs((ln.start - off) / vd * r.width - (ev.clientX - r.left)); if (d < bd) { bd = d; best = ln.index; } }
   return best;
+}
+/* intra-line cut boundary handle under the pointer (cut band, ±7px, k >= 1) */
+function tlCutHandleAt(ev) {
+  const c = $('timeline'), r = c.getBoundingClientRect(), { vd, off } = tlView();
+  const ry = ev.clientY - r.top;
+  if (ry < r.height * 0.28 || ry > r.height - 6) return null;
+  let best = null, bd = 7.5;
+  for (const ln of S.plan.lines) {
+    if (ln.interlude) continue;
+    const lc = lyricLineCuts(ln.index);
+    for (let k = 1; k < lc.length; k++) {
+      const d = Math.abs((lc[k].start - off) / vd * r.width - (ev.clientX - r.left));
+      if (d < bd) { bd = d; best = { line: ln.index, k }; }
+    }
+  }
+  return best;
+}
+function tlCutDragTo(h, ev) {
+  const ln = S.plan.lines[h.line]; if (!ln || ln.interlude) return;
+  const lc = lyricLineCuts(h.line); if (h.k < 1 || h.k >= lc.length) return;
+  let t = tlTime(ev);
+  if (!ev.shiftKey && S.plan.beats && S.plan.beats.length) {
+    let bt = null, bd = 0.12; for (const b of S.plan.beats) { const d = Math.abs(b - t); if (d < bd) { bd = d; bt = b; } if (b > t + 0.2) break; }
+    if (bt != null) t = bt;
+  }
+  const ct = Object.assign({}, ((S.project.overrides || {})[h.line] || {}).cutTime || {});
+  // pin sibling cut boundaries of this line so only cut k-1 and cut k exchange duration
+  for (let j = 1; j < lc.length; j++) if (j !== h.k && ct[j] == null) ct[j] = +Math.max(0, lc[j].start - ln.start).toFixed(3);
+  const prevT = h.k === 1 ? ln.start : (ct[h.k - 1] != null ? ln.start + +ct[h.k - 1] : lc[h.k - 1].start);
+  const nextT = h.k === lc.length - 1 ? ln.visEnd : (ct[h.k + 1] != null ? ln.start + +ct[h.k + 1] : lc[h.k + 1].start);
+  const lo = prevT + 0.22, hi = nextT - 0.22;
+  t = +J.clamp(t, lo, Math.max(lo, hi)).toFixed(3);
+  ct[h.k] = +Math.max(0, t - ln.start).toFixed(3);
+  setOv(h.line, { cutTime: ct });
+  replan(); seek(t + 0.001);
 }
 function tlDragTo(i, ev) {
   let t = tlTime(ev);
@@ -565,8 +717,8 @@ function pasteCurrentCut() {
   const k = lyricCutK(cut);
   if (!cut || k < 0) { toast('この位置のカットには貼り付けできません'); return; }
   remember();
-  freezeOtherLines(cut.line);
   const t0 = S.t;
+  setOv(cut.line, { keptCuts: undefined });
   CHIP_GROUPS.forEach(([g]) => {
     if (copiedCutTech[g] != null) setCutTech(cut.line, k, g, copiedCutTech[g]);
   });
@@ -579,8 +731,12 @@ function pasteCurrentCut() {
 function updateCutInfo() {
   const cut = J.cutAt(S.plan, S.t);
   const idx = cut ? cut.index : -1;
-  const li = cut ? cut.line : -1;
-  if (li !== S.curLine) { S.lineEls.forEach((el, i) => el.classList.toggle('cur', i === li)); S.curLine = li; followLine(li); }
+  const li = cut ? cut.line : -2;
+  if (li !== S.curLine) {
+    S.lineEls.forEach((el, i) => el.classList.toggle('cur', i === li));
+    if (S.titleEl) S.titleEl.classList.toggle('cur', !!(cut && cut.layout === 'title'));
+    S.curLine = li; followLine(li);
+  }
   if (idx === lastCutIdx) return;
   lastCutIdx = idx;
   // the cut playing now is marked in the line list
@@ -601,12 +757,12 @@ function updateCutInfo() {
       cut.bg && cut.bg !== 'none' ? chip('b', '背景', n(J.BG, cut.bg)) : '',
       cut.cam && cut.cam !== 'push' ? chip('c', 'カメラ', n(J.CAMERA, cut.cam)) : '',
       cut.trans ? chip('c', 'つなぎ', n(J.TRANS, cut.trans)) : '',
-      `<button type="button" class="ghost small cut-copy" ${k < 0 ? 'disabled' : ''} title="このカットの演出一式をコピー（C キー）">コピー</button>`,
-      `<button type="button" class="ghost small cut-paste" ${k < 0 || !copiedCutTech ? 'disabled' : ''} title="コピーした演出一式をこのカットに貼り付け（V キー）">貼り付け</button>`,
+      `<button type="button" class="ghost small cut-copy-btn" ${k < 0 ? 'disabled' : ''} title="このカットの演出一式をコピー（C キー）">コピー</button>`,
+      `<button type="button" class="ghost small cut-paste-btn" ${k < 0 || !copiedCutTech ? 'disabled' : ''} title="コピーした演出一式をこのカットに貼り付け（V キー）">貼り付け</button>`,
     ].join('');
     if (k >= 0) {
-      el.querySelector('.cut-copy')?.addEventListener('click', copyCurrentCut);
-      el.querySelector('.cut-paste')?.addEventListener('click', pasteCurrentCut);
+      el.querySelector('.cut-copy-btn')?.addEventListener('click', copyCurrentCut);
+      el.querySelector('.cut-paste-btn')?.addEventListener('click', pasteCurrentCut);
     }
     return;
   }
@@ -617,16 +773,25 @@ function updateCutInfo() {
     const forced = slot[g] != null && slot[g] !== '' && !quiet[g];
     bits.push(`<button type="button" class="chip ${cls}${forced ? ' is-forced' : ''}" data-g="${g}" aria-pressed="${cutPick.g === g ? 'true' : 'false'}" ${k < 0 ? 'disabled' : ''}><b>${label}</b>${escapeHtml(groupName(g, cutGroupVal(cut, g)))}</button>`);
   });
-  bits.push(`<button type="button" class="ghost small cut-copy" ${k < 0 ? 'disabled' : ''} title="このカットの演出一式をコピー（C キー）">コピー</button>`);
-  bits.push(`<button type="button" class="ghost small cut-paste" ${k < 0 || !copiedCutTech ? 'disabled' : ''} title="コピーした演出一式をこのカットに貼り付け（V キー）">貼り付け</button>`);
+  bits.push(`<button type="button" class="ghost small cut-copy-btn" ${k < 0 ? 'disabled' : ''} title="このカットの演出一式をコピー（C キー）">コピー</button>`);
+  bits.push(`<button type="button" class="ghost small cut-paste-btn" ${k < 0 || !copiedCutTech ? 'disabled' : ''} title="コピーした演出一式をこのカットに貼り付け（V キー）">貼り付け</button>`);
   bits.push(`<button type="button" class="ghost small cut-roll" data-roll="shuffle" ${k < 0 ? 'disabled' : ''} title="このカットだけ構成を再抽選">シャッフル</button>`);
   bits.push(`<button type="button" class="ghost small cut-roll accent" data-roll="omakase" ${k < 0 ? 'disabled' : ''} title="このカットだけ手法をランダムに">おまかせ</button>`);
+  if (k >= 0) {
+    bits.push(`<span class="cut-copy"><select id="copyKind" aria-label="コピーする項目"><option value="motion">動き一式</option><option value="cam">カメラ</option><option value="inout">登場・退場</option><option value="layout">レイアウト</option></select>`
+      + `<select id="copyScope" aria-label="適用する範囲"><option value="part">今のパート</option><option value="sel">選択した行</option><option value="line">この行</option><option value="all">すべての行</option></select>`
+      + `<button type="button" id="btnCopyMotion" class="ghost small">他へ適用</button></span>`);
+  }
   el.innerHTML = bits.join('');
   if (k >= 0) {
     el.querySelectorAll('button.chip[data-g]').forEach(b => b.addEventListener('click', () => toggleCutPick(b.dataset.g, cut, k)));
-    el.querySelector('.cut-copy')?.addEventListener('click', copyCurrentCut);
-    el.querySelector('.cut-paste')?.addEventListener('click', pasteCurrentCut);
+    el.querySelector('.cut-copy-btn')?.addEventListener('click', copyCurrentCut);
+    el.querySelector('.cut-paste-btn')?.addEventListener('click', pasteCurrentCut);
     el.querySelectorAll('button.cut-roll').forEach(b => b.addEventListener('click', () => rerollCurrentCut(b.dataset.roll)));
+    const ck = $('copyKind'), cs = $('copyScope'), cb = $('btnCopyMotion');
+    if (ck) { ck.value = S.copyKind || 'motion'; ck.addEventListener('change', () => { S.copyKind = ck.value; }); }
+    if (cs) { cs.value = S.copyScope || 'part'; cs.addEventListener('change', () => { S.copyScope = cs.value; }); }
+    if (cb) cb.addEventListener('click', () => applyCutMotionToScope(cut));
   }
   followCutPick(cut, k);
 }
@@ -651,12 +816,46 @@ function closeCutPick() {
 function toggleCutPick(g, cut, k) {
   if (S.mode !== 'pro') return;
   if (cutPick.g === g && cutPick.line === cut.line && cutPick.k === k) { closeCutPick(); updateCutInfo(); return; }
+  if (cutPick.g !== g) cutPick.tag = null;
   cutPick.g = g; cutPick.line = cut.line; cutPick.k = k;
   $('cutPick').hidden = false;
-  fillCutPick();
+  fillCutPick(true);
   lastCutIdx = -2; updateCutInfo();
 }
-function fillCutPick() {
+function cutPickMatchTag(def, tag) {
+  if (!tag) return true;
+  if (tag === 'set:wa') return !!def.wa;
+  if (tag === 'set:extra2') return !!(def.x2 || def.set === 'extra2');
+  if (tag.startsWith('set:')) return def.set === tag.slice(4);
+  if (tag.startsWith('mood:')) return Array.isArray(def.tags) && def.tags.includes(tag.slice(5));
+  return true;
+}
+function renderCutPickTags(allItems, tbl) {
+  const box = $('cutPickTags'); if (!box) return;
+  const tags = [];
+  for (const s of ['typo', 'kinetic', 'horror', 'extra2']) {
+    const id = 'set:' + s;
+    if (SET_UI[s] && allItems.some(k => cutPickMatchTag(tbl[k], id))) tags.push([id, SET_UI[s].badge, SET_UI[s].name]);
+  }
+  if (allItems.some(k => tbl[k] && tbl[k].wa)) tags.push(['set:wa', setBadges({ wa: true }).replace(/<[^>]+>/g, ''), '和風の演出']);
+  for (const [m, M] of Object.entries(J.MOODS || {})) {
+    if (m === 'chaos') continue;
+    const id = 'mood:' + m;
+    if (allItems.some(k => cutPickMatchTag(tbl[k], id))) tags.push([id, M.name, M.name]);
+  }
+  box.innerHTML = '';
+  tags.forEach(([id, label, title]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ghost small';
+    b.textContent = label;
+    b.title = title;
+    b.setAttribute('aria-pressed', String(cutPick.tag === id));
+    b.addEventListener('click', () => { cutPick.tag = cutPick.tag === id ? null : id; fillCutPick(); });
+    box.appendChild(b);
+  });
+}
+function fillCutPick(scrollActive) {
   const g = cutPick.g, grid = $('cutPickGrid');
   if (!g || !grid) return;
   const meta = CHIP_GROUPS.find(x => x[0] === g);
@@ -665,8 +864,22 @@ function fillCutPick() {
   const cur = cut ? cutGroupVal(cut, g) : '';
   const forced = cutTechSlot(cutPick.line, cutPick.k)[g];
   const onKey = forced || cur;
+  const tbl = J.registry(g) || {};
+  const allItems = J.order(g).filter(key => tbl[key] && !tbl[key].special);
+  if (cutPick.tag && !allItems.some(key => cutPickMatchTag(tbl[key], cutPick.tag))) cutPick.tag = null;
+  renderCutPickTags(allItems, tbl);
+  const qEl = $('cutPickFilter'), q = (qEl && qEl.value || '').trim().toLowerCase();
+  const items = allItems.filter(key => {
+    const def = tbl[key];
+    if (!cutPickMatchTag(def, cutPick.tag)) return false;
+    if (!q) return true;
+    const hay = [def.name, def.en || '', key, ...((def.tags || []).map(t => (J.MOODS[t] ? J.MOODS[t].name : t)))].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+  const cnt = $('cutPickCount');
+  if (cnt) cnt.textContent = (q || cutPick.tag) ? `${items.length}/${allItems.length}` : `${allItems.length}`;
   grid.innerHTML = '';
-  if (g === 'decor' || g === 'trans') {
+  if (!q && !cutPick.tag && (g === 'decor' || g === 'trans')) {
     const none = document.createElement('button');
     none.type = 'button';
     none.className = 'tcard' + (forced === 'none' ? ' is-on' : '');
@@ -676,9 +889,9 @@ function fillCutPick() {
   }
   const [W, H] = J.designSize(S.project.aspect || '16:9');
   const th = 80, tw = Math.max(72, Math.round(th * W / H));
-  const items = J.order(g).filter(key => J.registry(g)[key] && !J.registry(g)[key].special);
+  let activeBtn = null;
   items.forEach(key => {
-    const def = J.registry(g)[key];
+    const def = tbl[key];
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'tcard' + (key === onKey ? ' is-on' : '');
@@ -688,9 +901,11 @@ function fillCutPick() {
       setCutTech(cutPick.line, cutPick.k, g, key);
       replan();
     });
+    if (key === onKey) activeBtn = b;
     grid.appendChild(b);
   });
   queueThumbs(grid);
+  if (scrollActive && activeBtn) requestAnimationFrame(() => { try { activeBtn.scrollIntoView({ block: 'nearest' }); } catch (e) {} });
 }
 
 /* ---------------- 6-variant selector dialog ---------------- */
@@ -791,8 +1006,7 @@ function openVariants(lineIndex) {
 
     const select = () => {
       remember();
-      freezeOtherLines(lineIndex);
-      setOv(lineIndex, Object.assign({}, v.patch, { lockedCuts: undefined, lockedSeed: undefined }));
+      setOv(lineIndex, Object.assign({}, v.patch, { lock: false, lockedCuts: undefined, lockedSeed: undefined, keptCuts: undefined }));
       replan();
       commit();
       flushSave();
@@ -812,8 +1026,25 @@ function openVariants(lineIndex) {
 
 /* ---------------- line list ---------------- */
 function renderLines() {
-  const ol = $('lineList'); ol.innerHTML = ''; S.lineEls = []; S.curLine = -2;
+  const ol = $('lineList'); ol.innerHTML = ''; S.lineEls = []; S.titleEl = null; S.curLine = -2;
+  for (const idx of [...S.selLines]) if (idx < 0 || idx >= S.plan.lines.length) S.selLines.delete(idx);
   const ov = S.project.overrides, R = exportRangeLines();
+  const titleCut = S.plan.cuts.find(c => c.layout === 'title' && c.line === -1);
+  if (titleCut) {
+    const to = ov.title || {};
+    const tli = document.createElement('li');
+    tli.className = 'ln is-title';
+    tli.innerHTML = `<span class="no">00</span><span class="time mono muted" style="display:inline-block;padding:3px 4px">${titleCut.start.toFixed(2)}</span>`
+      + `<span class="txt" title="${escapeHtml(titleCut.text)}">${escapeHtml('〔タイトル〕' + titleCut.text)}</span>`
+      + `<div class="meta"><span class="cuts"></span><span class="tools">`
+      + `<button class="icon ghost dice" title="この行を再抽選（再生位置の行は D キー）">${ICON.dice}</button>`
+      + `<button class="icon ghost lock" title="この行の構成をロック（再生位置の行は L キー）" aria-pressed="${to.lock ? 'true' : 'false'}">${ICON.lock}</button>`
+      + `</span></div>`;
+    tli.querySelector('.txt').addEventListener('click', () => seek(titleCut.start + 0.001));
+    tli.querySelector('.dice').addEventListener('click', () => rerollTitle());
+    tli.querySelector('.lock').addEventListener('click', () => toggleTitleLock());
+    ol.appendChild(tli); S.titleEl = tli;
+  }
   const layoutOpts = '<option value="">自動</option>' + J.LAYOUT_ORDER.map(k => `<option value="${k}">${J.LAYOUTS[k].name}</option>`).join('');
   // layout menus hold only their current choice until they are used: a long song has hundreds of them
   // (with ~180 options each, building them all made every replan slow)
@@ -832,6 +1063,7 @@ function renderLines() {
     const dur = Math.max(0.05, ln.end - ln.start), chars = [...(ln.text || '').replace(/\s/g, '')].length;
     const cps = !ln.interlude && chars >= 3 ? chars / dur : 0;
     const speedBadge = cps >= 8.0 ? `<span class="badge warn-speed" title="読み切れない速さです（${cps.toFixed(1)}文字/秒・表示時間${dur.toFixed(2)}秒で${chars}文字）">⚠️ ${cps.toFixed(1)}字/s</span>` : '';
+    const isLast = i === S.plan.lines.length - 1, ownLast = isLast && S.project.timing.lastDur > 0;
     li.innerHTML = `<span class="no">${String(i + 1).padStart(2, '0')}</span>
       <span class="time-wrap">
         <button type="button" class="time-btn time-prev" title="時間を前に（0.05秒・Shiftで0.2秒）" aria-label="${i + 1}行目を前に">◀</button>
@@ -841,6 +1073,7 @@ function renderLines() {
       <span class="txt" title="${escapeHtml(label)}">${escapeHtml(label)}${speedBadge}</span>
       <div class="meta"><span class="cuts"></span>
       <span class="tools">
+        ${isLast ? `<input class="time last-dur pro-only mono" type="number" step="0.05" min="0.4" value="${(ln.end - ln.start).toFixed(2)}" title="最後の行の長さ（秒）" aria-label="最後の行の長さ（秒）" style="width:52px;${ownLast ? 'border-color:var(--cyan)' : ''}">` : ''}
         <button class="icon ghost edit" title="この行の歌詞を直す" aria-label="${i + 1}行目の歌詞を直す">${ICON.pen}</button>
         ${ln.interlude ? '' : `<button class="icon ghost variants" title="この行の6つの候補から選ぶ" aria-label="${i + 1}行目の6つの候補">${ICON.variants}</button>`}
         ${ln.interlude ? '' : `<select class="ncut" aria-label="${i + 1}行目のカット数">${cutOpts}</select>`}
@@ -849,7 +1082,8 @@ function renderLines() {
         <button class="icon ghost tapfrom" title="この行からタップで同期し直す" aria-label="${i + 1}行目からタップ">${ICON.tap}</button>
         <button class="icon ghost rng" title="書き出す範囲にする（Shift+クリックで範囲を広げる）" aria-pressed="${R && i >= R.from && i <= R.to ? 'true' : 'false'}" aria-label="${i + 1}行目を書き出す範囲に">${ICON.range}</button>
         <button class="icon ghost dice" title="この行を再抽選（再生位置の行は D キー）">${ICON.dice}</button>
-        ${ln.interlude ? '' : `<button class="icon ghost lock" title="この行の構成をロック（再生位置の行は L キー）" aria-pressed="${o.lock ? 'true' : 'false'}">${ICON.lock}</button>`}
+        <button class="icon ghost lock" title="この行の構成をロック（再生位置の行は L キー）" aria-pressed="${o.lock ? 'true' : 'false'}">${ICON.lock}</button>
+        <input type="checkbox" class="ln-sel pro-only" ${S.selLines.has(i) ? 'checked' : ''} title="一括操作の対象に選ぶ（Shift+クリックで範囲選択）" aria-label="一括操作の対象に選ぶ">
         <button class="icon ghost del" title="この行を削除" aria-label="${i + 1}行目を削除">${ICON.trash}</button>
       </span></div>`;
     const q = sel => li.querySelector(sel);
@@ -885,17 +1119,33 @@ function renderLines() {
     };
     if (q('.time-prev')) q('.time-prev').addEventListener('click', e => stepTime(-1, e));
     if (q('.time-next')) q('.time-next').addEventListener('click', e => stepTime(1, e));
+    if (q('.last-dur')) q('.last-dur').addEventListener('change', e => {
+      const v = parseFloat(e.target.value);
+      pushEdit();
+      S.project.timing.lastDur = isFinite(v) && e.target.value !== '' ? +J.clamp(v, 0.35, 30).toFixed(2) : 0;
+      replan();
+    });
     q('.txt').addEventListener('click', () => seek(ln.start + 0.001));
     q('.txt').addEventListener('dblclick', () => editLine(li, ln));
     q('.edit').addEventListener('click', () => editLine(li, ln));
-    if (q('.lay')) q('.lay').addEventListener('change', e => { remember(); freezeOtherLines(i); setOv(i, { layout: e.target.value || undefined, lockedCuts: undefined }); replan(); commit(); });
-    if (q('.ncut')) q('.ncut').addEventListener('change', e => { remember(); freezeOtherLines(i); setOv(i, { cuts: +e.target.value || undefined, single: undefined, lockedCuts: undefined }); replan(); commit(); seek(ln.start + 0.001); });
-    q('.tapone').addEventListener('click', () => startTapOne(i));
+    if (q('.lay')) q('.lay').addEventListener('change', e => { remember(); setOv(i, { layout: e.target.value || undefined, keptCuts: undefined }); replan(); commit(); });
+    if (q('.ncut')) q('.ncut').addEventListener('change', e => { remember(); setOv(i, { cuts: +e.target.value || undefined, single: undefined, keptCuts: undefined }); replan(); commit(); seek(ln.start + 0.001); });
+    if (q('.tapone')) q('.tapone').addEventListener('click', () => startTapOne(i));
     q('.tapfrom').addEventListener('click', () => startTap(i));
     q('.rng').addEventListener('click', e => setExportRange(i, e.shiftKey));
     if (q('.dice')) q('.dice').addEventListener('click', () => rerollLine(i));
     if (q('.lock')) q('.lock').addEventListener('click', () => toggleLineLock(i));
     if (q('.del')) q('.del').addEventListener('click', () => deleteLine(i));
+    if (q('.ln-sel')) q('.ln-sel').addEventListener('click', e => {
+      const on = e.target.checked;
+      if (e.shiftKey && S.lastSelLine >= 0) {
+        const a = Math.min(S.lastSelLine, i), b = Math.max(S.lastSelLine, i);
+        for (let j = a; j <= b; j++) { if (on) S.selLines.add(j); else S.selLines.delete(j); if (S.lineEls[j]) { const cb = S.lineEls[j].querySelector('.ln-sel'); if (cb) cb.checked = on; } }
+      } else {
+        if (on) S.selLines.add(i); else S.selLines.delete(i);
+      }
+      S.lastSelLine = i;
+    });
     const cutsEl = q('.cuts');
     S.plan.cuts.filter(c => c.line === i && J.LAYOUTS[c.layout] && !J.LAYOUTS[c.layout].special).forEach((c, k) => {
       const forced = o.cutLayouts && o.cutLayouts[k];
@@ -1150,6 +1400,7 @@ function reconcileLyrics(oldLyrics, newLyrics, project) {
 
   const newOverrides = {};
   for (const [k, v] of Object.entries(project.overrides || {})) {
+    if (!/^\d+$/.test(k)) { newOverrides[k] = v; continue; }
     const oldIdx = +k, newIdx = map[oldIdx];
     if (newIdx != null) newOverrides[newIdx] = v;
   }
@@ -1210,6 +1461,7 @@ async function resetAll() {
   audioSeq++;                                  // a song still being analysed must not come back after the reset
   S.project = mergeProject(null); S.project.lyrics = '';
   S.audio = null; if ($('audioFile')) $('audioFile').value = '';
+  clearRefMedia(true);
   if (J.forgetSong) await J.forgetSong();
   $('audioName').textContent = audioNameDefault;
   ED.undo = []; ED.redo = []; H.list = []; H.i = -1;
@@ -1264,22 +1516,144 @@ function bindRangeUI() {
     flushSave(); renderLines();
   }));
 }
-/* この行を再抽選 / ロック: each is one step of 前の案 / 次の案, so a reroll can be taken back */
+/* Reroll / lock a single line: uses ov.reroll (isolated per-line RNG) and keptCuts on unlock so other unlocked lines never shift (#47) */
+function clearUnlockedRerolls() {
+  const ov = S.project.overrides || {};
+  for (const [k, o] of Object.entries(ov)) {
+    if (!o || o.lock) continue;
+    delete o.reroll; delete o.keptCuts; delete o.keptInter; delete o.keptCut; delete o.seed;
+    if (!Object.keys(o).length) delete ov[k];
+  }
+}
+function stripQuietCutTech(cur) {
+  if (!cur.cutQuiet || !cur.cutTech) return { cutTech: cur.cutTech, cutLayouts: cur.cutLayouts, cutQuiet: undefined };
+  const ct = {}, cl = Object.assign({}, cur.cutLayouts || {});
+  for (const [k, slot] of Object.entries(cur.cutTech)) {
+    const q = cur.cutQuiet[k] || {}, next = {};
+    for (const [g, v] of Object.entries(slot || {})) { if (!q[g]) next[g] = v; else if (g === 'layout') delete cl[k]; }
+    if (Object.keys(next).length) ct[k] = next;
+  }
+  return { cutTech: Object.keys(ct).length ? ct : undefined, cutLayouts: Object.keys(cl).length ? cl : undefined, cutQuiet: undefined };
+}
+function lineCutSig(plan, i) {
+  const ln = plan.lines[i];
+  if (ln && ln.interlude) return plan.cuts.filter(c => c.line === i).map(c => [c.bg, c.cam, c.scheme, (c.decor || []).map(d => d.id).join('+')].join(':')).join('|');
+  return plan.cuts.filter(c => c.line === i && c.utext != null).map(c => [c.layout, c.enter, c.hold, c.exit, c.cam, c.bg, c.treat, c.scheme].join(':')).join('|');
+}
+function rerollOneLineNoCommit(i) {
+  const ln = S.plan.lines[i]; if (!ln) return false;
+  const cur = (S.project.overrides || {})[i] || {};
+  const prevSig = lineCutSig(S.plan, i);
+  const clean = stripQuietCutTech(cur);
+  let r = (cur.reroll | 0) + 1;
+  for (let tries = 0; tries < 6; tries++, r++) {
+    setOv(i, Object.assign({ reroll: r, lock: false, lockedSeed: undefined, lockedCuts: undefined, keptCuts: undefined, lockedInter: undefined, keptInter: undefined }, clean));
+    const cand = J.plan(S.project, audioLike());
+    if (lineCutSig(cand, i) !== prevSig) break;
+  }
+  return true;
+}
 function rerollLine(i) {
+  const ln = S.plan.lines[i]; if (!ln || S.exporting || S.tap) return;
+  remember();
+  rerollOneLineNoCommit(i);
+  replan(); commit(); seek(S.plan.lines[i].start + 0.001);
+}
+function setLineLockState(i, wantLock) {
+  const ln = S.plan.lines[i]; if (!ln) return;
+  const cur = (S.project.overrides || {})[i] || {};
+  if (ln.interlude) {
+    const snap = J.interludeSnapshot(S.plan, i) || undefined;
+    if (!wantLock) setOv(i, { lock: false, lockedInter: undefined, keptInter: cur.lockedInter || snap });
+    else setOv(i, { lock: true, lockedInter: snap, keptInter: undefined });
+    return;
+  }
+  const snap = J.lineSnapshot(S.plan, i) || undefined;
+  if (!wantLock) setOv(i, { lock: false, lockedSeed: undefined, lockedCuts: undefined, keptCuts: cur.lockedCuts || snap });
+  else setOv(i, { lock: true, lockedSeed: ln.seed, lockedCuts: snap, keptCuts: undefined });
+}
+function toggleLineLock(i) {
   const ln = S.plan.lines[i]; if (!ln || S.exporting || S.tap) return;
   const cur = (S.project.overrides || {})[i] || {};
   remember();
-  freezeOtherLines(i);
-  setOv(i, { seed: (cur.seed | 0) + 1, lock: false, lockedSeed: undefined, lockedCuts: undefined });
-  replan(); commit(); seek(S.plan.lines[i].start + 0.001);
-}
-function toggleLineLock(i) {
-  const ln = S.plan.lines[i]; if (!ln || ln.interlude || S.exporting || S.tap) return;
-  const cur = (S.project.overrides || {})[i] || {};
-  remember();
-  if (cur.lock) setOv(i, { lock: false, lockedSeed: undefined, lockedCuts: undefined });
-  else setOv(i, { lock: true, lockedSeed: ln.seed, lockedCuts: J.lineSnapshot(S.plan, i) || undefined });
+  setLineLockState(i, !cur.lock);
   replan(); commit();
+}
+function rerollTitle() {
+  if (S.exporting || S.tap) return;
+  const tc = S.plan.cuts.find(c => c.layout === 'title' && c.line === -1); if (!tc) return;
+  const cur = (S.project.overrides || {}).title || {};
+  const prevSig = [tc.enter, tc.hold, tc.exit, tc.cam, tc.scheme, JSON.stringify(tc.params)].join(':');
+  remember();
+  let r = (cur.reroll | 0) + 1;
+  for (let tries = 0; tries < 6; tries++, r++) {
+    setOv('title', { reroll: r, lock: false, lockedCut: undefined, keptCut: undefined });
+    const cand = J.plan(S.project, audioLike());
+    const nc = cand.cuts.find(c => c.layout === 'title' && c.line === -1);
+    if (!nc || [nc.enter, nc.hold, nc.exit, nc.cam, nc.scheme, JSON.stringify(nc.params)].join(':') !== prevSig) break;
+  }
+  replan(); commit(); seek(tc.start + 0.001);
+}
+function toggleTitleLock() {
+  if (S.exporting || S.tap) return;
+  const tc = S.plan.cuts.find(c => c.layout === 'title' && c.line === -1); if (!tc) return;
+  const cur = (S.project.overrides || {}).title || {};
+  const snap = J.titleSnapshot(S.plan) || undefined;
+  remember();
+  if (cur.lock) setOv('title', { lock: false, lockedCut: undefined, keptCut: cur.lockedCut || snap });
+  else setOv('title', { lock: true, lockedCut: snap, keptCut: undefined });
+  replan(); commit();
+}
+function sectionLinesOf(refIdx) {
+  const L = S.plan.lines;
+  if (!L.length) return [];
+  let idx = refIdx >= 0 && refIdx < L.length ? refIdx : 0;
+  let s = idx, e = idx;
+  if (L[idx].interlude) return [idx];
+  while (s > 0 && !L[s].gapBefore && !L[s - 1].interlude) s--;
+  while (e + 1 < L.length && !L[e + 1].gapBefore && !L[e + 1].interlude) e++;
+  const out = [];
+  for (let j = s; j <= e; j++) out.push(j);
+  return out;
+}
+function targetLinesForScope(scope, fallbackLine) {
+  const n = S.plan.lines.length;
+  if (scope === 'line') return fallbackLine >= 0 && fallbackLine < n ? [fallbackLine] : [];
+  if (scope === 'all') return S.plan.lines.map((_, i) => i);
+  if (scope === 'part') {
+    const cur = fallbackLine != null && fallbackLine >= 0 ? fallbackLine : lineAtPlayhead();
+    return sectionLinesOf(cur >= 0 ? cur : 0);
+  }
+  return [...S.selLines].filter(i => i >= 0 && i < n).sort((a, b) => a - b);
+}
+function applyCutMotionToScope(cut) {
+  if (!cut || S.exporting || S.tap) return;
+  const kind = ($('copyKind') && $('copyKind').value) || S.copyKind || 'motion';
+  const scope = ($('copyScope') && $('copyScope').value) || S.copyScope || 'part';
+  const targets = targetLinesForScope(scope, cut.line).filter(i => !S.plan.lines[i].interlude);
+  if (!targets.length) { toast('対象の行を選んでください'); return; }
+  const props = kind === 'cam' ? ['cam'] : kind === 'inout' ? ['enter', 'exit'] : kind === 'layout' ? ['layout'] : ['enter', 'hold', 'exit', 'cam'];
+  remember();
+  const patch = { keptCuts: undefined };
+  for (const g of props) patch[g] = cutGroupVal(cut, g);
+  targets.forEach(i => {
+    const cur = Object.assign({}, (S.project.overrides || {})[i] || {});
+    if (cur.lock) return;
+    if (cur.cutTech) {
+      const ct = {};
+      for (const [ck, slot] of Object.entries(cur.cutTech)) {
+        const ns = Object.assign({}, slot);
+        props.forEach(g => delete ns[g]);
+        if (Object.keys(ns).length) ct[ck] = ns;
+      }
+      cur.cutTech = Object.keys(ct).length ? ct : undefined;
+    }
+    if (props.includes('layout')) cur.cutLayouts = undefined;
+    S.project.overrides[i] = cur;
+    setOv(i, patch);
+  });
+  replan(); commit();
+  toast(`${targets.length} 行に適用しました`);
 }
 // the lyric line under the playhead (-1: title card or none)
 function lineAtPlayhead() { const c = J.cutAt(S.plan, S.t); return c && c.line >= 0 ? c.line : -1; }
@@ -1287,27 +1661,6 @@ function setOv(i, patch) {
   const cur = Object.assign({}, S.project.overrides[i] || {}, patch);
   for (const k of Object.keys(cur)) if (cur[k] === undefined || cur[k] === false || cur[k] === '') delete cur[k];
   if (Object.keys(cur).length) S.project.overrides[i] = cur; else delete S.project.overrides[i];
-}
-function freezeOtherLines(targetIndex) {
-  if (!S.plan || !S.plan.lines) return;
-  S.plan.lines.forEach((otherLn, idx) => {
-    if (idx !== targetIndex) {
-      const curO = S.project.overrides[idx] || {};
-      if (!curO.lockedCuts) {
-        const snap = J.lineSnapshot(S.plan, idx);
-        if (snap) setOv(idx, { lockedCuts: snap, lockedSeed: otherLn.seed });
-      }
-    }
-  });
-}
-function clearAutoSnapshots() {
-  for (const [k, o] of Object.entries(S.project.overrides || {})) {
-    if (o && !o.lock) {
-      delete o.lockedCuts;
-      delete o.lockedSeed;
-      if (!Object.keys(o).length) delete S.project.overrides[k];
-    }
-  }
 }
 function setCutLayout(i, k, layout) { setCutTech(i, k, 'layout', layout); }
 function setCutTech(i, k, group, key) {
@@ -1537,7 +1890,7 @@ function restartPreview() { seek(0); if (!S.playing && S.mode !== 'pro') play();
 const themeName = th => { const o = document.querySelector(`.themeSel option[value="${th}"]`); return o ? o.textContent : th; };
 function omakase() {
   if (S.exporting || S.tap) return;
-  clearAutoSnapshots();
+  clearUnlockedRerolls();
   remember();
   const keepE = lockedEnabled(), keepP = lockedParams();
   const th = J.THEMES[S.project.themeId] ? S.project.themeId : null;
@@ -1569,7 +1922,7 @@ function rerollPart(part) {
     restoreEnabled(keepE); restoreParams(keepP);
     msg = `雰囲気：${J.MOODS[r.mood].name}`;
   } else if (part === 'cut') {
-    clearAutoSnapshots();
+    clearUnlockedRerolls();
     P.seed = (Math.random() * 1e9) | 0;
     msg = '構成：レイアウトと動きを再抽選';
   }
@@ -1804,6 +2157,11 @@ function syncOut() {
   $('outAspect').value = S.project.aspect; $('outRes').value = String(S.project.res); $('outFps').value = String(S.project.fps);
   $('eAspect').value = S.project.aspect; $('eRes').value = String(S.project.res); $('eFps').value = String(S.project.fps);
   $('outQuality').value = S.project.quality || 'high'; $('outAudio').checked = S.project.includeAudio !== false;
+  const fo = S.project.fadeOut || {};
+  if ($('outTail')) $('outTail').value = S.project.timing.tail ?? 0.9;
+  if ($('outTailFixed')) $('outTailFixed').checked = !!S.project.timing.tailFixed;
+  if ($('outFadeV')) $('outFadeV').value = fo.video || 0;
+  if ($('outFadeA')) $('outFadeA').value = fo.audio || 0;
   const k = J.keyMode(S.project) || 'off';
   $('outKey').value = k; $('eKey').value = k;
   $('outCenter').checked = $('eCenter').checked = !!S.project.centerFree;
@@ -1874,7 +2232,7 @@ async function runExport(kind) {
       if (r.tried && r.tried.length) txt.textContent += '（最初の方法では失敗したため、別のエンコーダーで書き出しました）';
       // audio that some players cannot play (Opus), or none at all: save the soundtrack as WAV next to it
       if (r.audioWanted && r.audio !== 'aac') {
-        await J.saveFile(baseName() + rangeSuffix() + '_audio.wav', J.audioWav(S.audio.buffer, span.dur, span.t0));
+        await J.saveFile(baseName() + rangeSuffix() + '_audio.wav', J.audioWav(S.audio.buffer, span.dur, span.t0, (plan.fadeOut && plan.fadeOut.audio) || 0));
         txt.textContent += r.audio ? '。このブラウザでは音声が Opus になり、iPhone・QuickTime などでは音が出ないことがあるため、音声を WAV でも保存しました' : '。このブラウザは音声を書き出せないため、音声を WAV で別に保存しました（動画編集ソフトで重ねてください）';
       } else if (S.project.includeAudio !== false && !S.audio && S.project.audioName) txt.textContent += '。曲が読み込まれていないため音声なしです（「曲を読み込む」から読み込み直してください）';
     } else {
@@ -2103,7 +2461,7 @@ function bind() {
   $('offset').addEventListener('change', e => { S.project.timing.offset = Math.max(0, parseFloat(e.target.value) || 0); replan(); });
   $('lineScale').addEventListener('change', e => { S.project.timing.lineScale = J.clamp(parseFloat(e.target.value) || 1, 0.3, 4); replan(); });
   $('snap').addEventListener('change', e => { S.project.timing.snap = e.target.checked; replan(); });
-  $('btnResetTimes').addEventListener('click', () => { S.project.timing.lineTimes = {}; replan(); });
+  $('btnResetTimes').addEventListener('click', () => { S.project.timing.lineTimes = {}; S.project.timing.lastDur = 0; replan(); });
   const btnDraft = $('btnDraftTimes');
   if (btnDraft) btnDraft.addEventListener('click', () => {
     if (!S.audio) { toast('曲を先に読み込んでください'); return; }
@@ -2138,8 +2496,9 @@ function bind() {
       toast(tcSecMode ? '時間表示：秒（例 106.25s）' : '時間表示：分:秒（例 01:46.25）');
     });
   });
-  const cutPickAuto = $('cutPickAuto'), cutPickClose = $('cutPickClose');
+  const cutPickAuto = $('cutPickAuto'), cutPickClose = $('cutPickClose'), cutPickFilter = $('cutPickFilter');
   if (cutPickClose) cutPickClose.addEventListener('click', () => { closeCutPick(); updateCutInfo(); });
+  if (cutPickFilter) cutPickFilter.addEventListener('input', () => fillCutPick());
   if (cutPickAuto) cutPickAuto.addEventListener('click', () => {
     if (!cutPick.g) return;
     setCutTech(cutPick.line, cutPick.k, cutPick.g, '');
@@ -2150,7 +2509,7 @@ function bind() {
     S.loop = LOOP_CYCLE[(i < 0 ? 0 : i + 1) % LOOP_CYCLE.length];
     syncLoopBtn(); S.need = true;
   });
-  $('btnShuffle').addEventListener('click', () => { clearAutoSnapshots(); remember(); S.project.seed = (Math.random() * 1e9) | 0; $('seed').value = S.project.seed; replan(); commit(); });
+  $('btnShuffle').addEventListener('click', () => { remember(); clearUnlockedRerolls(); S.project.seed = (Math.random() * 1e9) | 0; $('seed').value = S.project.seed; replan(); commit(); });
   const sc = $('scrub');
   sc.addEventListener('input', () => { S.scrubbing = true; seek(sc.value / 10000 * S.plan.duration); });
   sc.addEventListener('change', () => { S.scrubbing = false; });
@@ -2158,18 +2517,45 @@ function bind() {
   let drag = false, raf = 0;
   tl.addEventListener('pointerdown', e => {
     tl.setPointerCapture(e.pointerId);
-    const h = S.tap || S.exporting ? -1 : tlHandleAt(e);
-    if (h >= 0) { pushEdit(); TL.drag = h; pause(); tl.style.cursor = 'ew-resize'; return; }
+    if (!S.tap && !S.exporting) {
+      const h = tlHandleAt(e);
+      if (h >= 0) { pushEdit(); TL.drag = h; pause(); tl.style.cursor = 'ew-resize'; return; }
+      const ch = tlCutHandleAt(e);
+      if (ch) { pushEdit(); TL.dragCut = ch; pause(); tl.style.cursor = 'ew-resize'; return; }
+    }
     drag = true; timelineSeek(e);
+  });
+  tl.addEventListener('dblclick', e => {
+    if (S.tap || S.exporting) return;
+    const ch = tlCutHandleAt(e);
+    if (!ch) return;
+    const cur = (S.project.overrides || {})[ch.line] || {};
+    if (!cur.cutTime || cur.cutTime[ch.k] == null) return;
+    pushEdit();
+    const ct = Object.assign({}, cur.cutTime); delete ct[ch.k];
+    setOv(ch.line, { cutTime: Object.keys(ct).length ? ct : undefined });
+    replan();
   });
   tl.addEventListener('pointermove', e => {
     if (TL.drag >= 0) { const ev = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey }; cancelAnimationFrame(raf); raf = requestAnimationFrame(() => tlDragTo(TL.drag, ev)); return; }
+    if (TL.dragCut) { const ev = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey }, hc = TL.dragCut; cancelAnimationFrame(raf); raf = requestAnimationFrame(() => tlCutDragTo(hc, ev)); return; }
     if (drag) { timelineSeek(e); return; }
-    const hv = tlHandleAt(e); if (hv !== TL.hover) { TL.hover = hv; tl.style.cursor = hv >= 0 ? 'ew-resize' : 'pointer'; drawTimeline(); }
+    const hv = tlHandleAt(e), hc = hv >= 0 ? null : tlCutHandleAt(e);
+    const sameCut = (a, b) => (a === b) || !!(a && b && a.line === b.line && a.k === b.k);
+    if (hv !== TL.hover || !sameCut(hc, TL.hoverCut)) {
+      TL.hover = hv; TL.hoverCut = hc;
+      tl.style.cursor = (hv >= 0 || hc) ? 'ew-resize' : 'pointer';
+      drawTimeline();
+    }
   });
-  const endDrag = () => { if (TL.drag >= 0) { TL.drag = -1; flushSave(); renderLines(); drawTimeline(); } drag = false; };
+  const endDrag = () => {
+    if (TL.drag >= 0 || TL.dragCut) { TL.drag = -1; TL.dragCut = null; flushSave(); renderLines(); drawTimeline(); }
+    drag = false;
+  };
   tl.addEventListener('pointerup', endDrag); tl.addEventListener('pointercancel', endDrag);
-  tl.addEventListener('pointerleave', () => { if (TL.hover >= 0 && TL.drag < 0) { TL.hover = -1; drawTimeline(); } });
+  tl.addEventListener('pointerleave', () => {
+    if ((TL.hover >= 0 || TL.hoverCut) && TL.drag < 0 && !TL.dragCut) { TL.hover = -1; TL.hoverCut = null; drawTimeline(); }
+  });
   tl.addEventListener('wheel', e => {
     e.preventDefault();
     const { vd } = tlView();
@@ -2182,6 +2568,54 @@ function bind() {
   $('btnUndoEdit').addEventListener('click', () => edGo(-1));
   $('tapBack').addEventListener('click', tapBack);
   bindRangeUI();
+  if ($('batchSelAll')) $('batchSelAll').addEventListener('click', () => {
+    const all = S.selLines.size === S.plan.lines.length;
+    S.selLines.clear();
+    if (!all) S.plan.lines.forEach((_, i) => S.selLines.add(i));
+    renderLines();
+  });
+  if ($('batchCuts')) $('batchCuts').addEventListener('change', e => {
+    const raw = e.target.value; e.target.value = '';
+    if (raw === '' || S.exporting || S.tap) return;
+    const scope = ($('batchScope') && $('batchScope').value) || 'sel';
+    const targets = targetLinesForScope(scope).filter(i => !S.plan.lines[i].interlude && !((S.project.overrides || {})[i] || {}).lock);
+    if (!targets.length) { toast('対象の行を選んでください'); return; }
+    const n = +raw;
+    remember();
+    targets.forEach(i => setOv(i, { cuts: n > 0 ? n : undefined, single: undefined, keptCuts: undefined }));
+    replan(); commit();
+    toast(`${targets.length} 行に適用しました`);
+  });
+  if ($('batchReroll')) $('batchReroll').addEventListener('click', () => {
+    if (S.exporting || S.tap) return;
+    const scope = ($('batchScope') && $('batchScope').value) || 'sel';
+    const targets = targetLinesForScope(scope).filter(i => !((S.project.overrides || {})[i] || {}).lock);
+    if (!targets.length) { toast('対象の行を選んでください'); return; }
+    remember();
+    targets.forEach(i => rerollOneLineNoCommit(i));
+    replan(); commit();
+    toast(`${targets.length} 行に適用しました`);
+  });
+  if ($('batchLock')) $('batchLock').addEventListener('click', () => {
+    if (S.exporting || S.tap) return;
+    const scope = ($('batchScope') && $('batchScope').value) || 'sel';
+    const targets = targetLinesForScope(scope);
+    if (!targets.length) { toast('対象の行を選んでください'); return; }
+    remember();
+    targets.forEach(i => setLineLockState(i, true));
+    replan(); commit();
+    toast(`${targets.length} 行に適用しました`);
+  });
+  if ($('batchUnlock')) $('batchUnlock').addEventListener('click', () => {
+    if (S.exporting || S.tap) return;
+    const scope = ($('batchScope') && $('batchScope').value) || 'sel';
+    const targets = targetLinesForScope(scope);
+    if (!targets.length) { toast('対象の行を選んでください'); return; }
+    remember();
+    targets.forEach(i => setLineLockState(i, false));
+    replan(); commit();
+    toast(`${targets.length} 行に適用しました`);
+  });
   document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {
     document.querySelectorAll('.tabs button').forEach(x => x.setAttribute('aria-selected', String(x === b)));
     document.querySelectorAll('.tabpane').forEach(p => { p.hidden = p.dataset.pane !== b.dataset.tab; });
@@ -2213,8 +2647,8 @@ function bind() {
   $('fxHud').addEventListener('change', e => { S.project.fx.hud = e.target.value; replan(); });
   $('fxHideNo').addEventListener('change', e => { remember(); S.project.fx.hideNo = e.target.checked; replan(); commit(); });
   $('fxHideTime').addEventListener('change', e => { remember(); S.project.fx.hideTime = e.target.checked; replan(); commit(); });
-  $('seed').addEventListener('change', e => { clearAutoSnapshots(); S.project.seed = parseInt(e.target.value, 10) || 0; replan(); });
-  $('btnSeed').addEventListener('click', () => { clearAutoSnapshots(); S.project.seed = (Math.random() * 1e9) | 0; $('seed').value = S.project.seed; replan(); });
+  $('seed').addEventListener('change', e => { clearUnlockedRerolls(); S.project.seed = parseInt(e.target.value, 10) || 0; replan(); });
+  $('btnSeed').addEventListener('click', () => { remember(); clearUnlockedRerolls(); S.project.seed = (Math.random() * 1e9) | 0; $('seed').value = S.project.seed; replan(); commit(); });
   const colorToggle = (flag, keys) => e => {
     remember();
     const c = S.project.colors; c[flag] = e.target.checked;
@@ -2252,6 +2686,10 @@ function bind() {
     toast(k ? `背景：${k === 'green' ? 'グリーンバック' : 'ブラックバック'}（白い文字と演出だけ）` : '背景：通常（スタイルの配色）');
   }));
   $('outAudio').addEventListener('change', e => { S.project.includeAudio = e.target.checked; autosave(); });
+  if ($('outTail')) $('outTail').addEventListener('change', e => { S.project.timing.tail = J.clamp(parseFloat(e.target.value) || 0, 0, 30); replan(); });
+  if ($('outTailFixed')) $('outTailFixed').addEventListener('change', e => { S.project.timing.tailFixed = e.target.checked; replan(); });
+  if ($('outFadeV')) $('outFadeV').addEventListener('change', e => { S.project.fadeOut = Object.assign({}, S.project.fadeOut, { video: J.clamp(parseFloat(e.target.value) || 0, 0, 15) }); replan(); });
+  if ($('outFadeA')) $('outFadeA').addEventListener('change', e => { S.project.fadeOut = Object.assign({}, S.project.fadeOut, { audio: J.clamp(parseFloat(e.target.value) || 0, 0, 15) }); replan(); });
   document.querySelectorAll('.centerDirSel').forEach(el => el.addEventListener('change', e => {
     S.project.centerDir = e.target.value; syncOut(); replan(); flushSave();
     toast(e.target.value === 'lr' ? '縦長の画面：左右に分けます' : '縦長の画面：上下に分けます');
@@ -2261,6 +2699,11 @@ function bind() {
     const tall = S.plan.H > S.plan.W * 1.1 && S.project.centerDir !== 'lr';
     toast(e.target.checked ? `中央を空けました：文字と演出を${tall ? '上下' : '左右'}に置きます` : '中央を空けるのをやめました');
   }));
+  document.querySelectorAll('.ref-file').forEach(el => el.addEventListener('change', e => { const f = e.target.files && e.target.files[0]; if (f) loadRefFile(f); }));
+  document.querySelectorAll('.ref-clear').forEach(el => el.addEventListener('click', () => clearRefMedia(false)));
+  document.querySelectorAll('.ref-show').forEach(el => el.addEventListener('change', e => { REF.show = e.target.checked; syncRefUI(); syncRefVideo(true); S.need = true; }));
+  document.querySelectorAll('.ref-mode').forEach(el => el.addEventListener('change', e => { REF.mode = e.target.value; syncRefUI(); S.need = true; }));
+  document.querySelectorAll('.ref-alpha').forEach(el => el.addEventListener('input', e => { REF.opacity = J.clamp((+e.target.value || 75) / 100, 0.1, 1); syncRefUI(); S.need = true; }));
   $('btnMP4').addEventListener('click', () => runExport('mp4'));
   ['btnMP4File', 'eMP4File'].forEach(id => $(id).addEventListener('click', () => runExport('mp4file')));
   $('btnPNG').addEventListener('click', () => runExport('png'));
@@ -2387,8 +2830,16 @@ function bind() {
     else if (e.code === 'ArrowRight') seek(S.t + (e.shiftKey ? 1 : 1 / S.plan.fps));
     else if (e.code === 'ArrowLeft') seek(S.t - (e.shiftKey ? 1 : 1 / S.plan.fps));
     else if (e.code === 'KeyR' && !e.metaKey && !e.ctrlKey && !e.altKey && !S.exporting) { e.preventDefault(); omakase(); }
-    else if (e.code === 'KeyD' && !e.metaKey && !e.ctrlKey && !e.altKey) { const i = lineAtPlayhead(); if (i >= 0) { e.preventDefault(); rerollLine(i); } }
-    else if (e.code === 'KeyL' && !e.metaKey && !e.ctrlKey && !e.altKey) { const i = lineAtPlayhead(); if (i >= 0) { e.preventDefault(); toggleLineLock(i); } }
+    else if (e.code === 'KeyD' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const c = J.cutAt(S.plan, S.t);
+      if (c && c.layout === 'title') { e.preventDefault(); rerollTitle(); }
+      else { const i = lineAtPlayhead(); if (i >= 0) { e.preventDefault(); rerollLine(i); } }
+    }
+    else if (e.code === 'KeyL' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const c = J.cutAt(S.plan, S.t);
+      if (c && c.layout === 'title') { e.preventDefault(); toggleTitleLock(); }
+      else { const i = lineAtPlayhead(); if (i >= 0) { e.preventDefault(); toggleLineLock(i); } }
+    }
     else if (e.code === 'KeyC' && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); copyCurrentCut(); }
     else if (e.code === 'KeyV' && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); pasteCurrentCut(); }
   });

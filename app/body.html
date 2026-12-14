@@ -81,6 +81,14 @@
 
       <div class="sec">
         <div class="sec-h"><h2>行とカット</h2><span id="linesInfo" class="muted mono"></span></div>
+        <div id="batchBar" class="batch-bar pro-only">
+          <select id="batchScope" aria-label="一括操作の対象"><option value="sel">選択した行</option><option value="part">今のパート</option><option value="all">すべての行</option></select>
+          <button type="button" id="batchSelAll" class="ghost small">全選択</button>
+          <select id="batchCuts" aria-label="カット数を一括変更"><option value="">一括カット数…</option><option value="0">カット 自動</option><option value="1">カット 1</option><option value="2">カット 2</option><option value="3">カット 3</option><option value="4">カット 4</option><option value="5">カット 5</option><option value="6">カット 6</option></select>
+          <button type="button" id="batchReroll" class="ghost small">一括再抽選</button>
+          <button type="button" id="batchLock" class="ghost small">一括ロック</button>
+          <button type="button" id="batchUnlock" class="ghost small">ロック解除</button>
+        </div>
         <ol id="lineList"></ol>
       </div>
     </section>
@@ -114,11 +122,18 @@
       <canvas id="timeline" aria-label="タイムライン（クリックで移動・行の区切りはドラッグで調整）"></canvas>
       <div class="cutinfo" id="cutInfo"></div>
       <div id="cutPick" class="cut-pick pro-only" hidden>
-        <div class="cut-pick-h">
-          <strong id="cutPickTitle">手法</strong>
-          <span class="muted" id="cutPickHint">このカットだけ差し替え</span>
-          <button type="button" id="cutPickAuto" class="ghost small">自動</button>
-          <button type="button" id="cutPickClose" class="ghost small" aria-label="閉じる">✕</button>
+        <div class="cut-pick-top">
+          <div class="cut-pick-h">
+            <strong id="cutPickTitle">手法</strong>
+            <span class="muted" id="cutPickHint">このカットだけ差し替え</span>
+            <span id="cutPickCount" class="muted mono"></span>
+            <button type="button" id="cutPickAuto" class="ghost small">自動</button>
+            <button type="button" id="cutPickClose" class="ghost small" aria-label="閉じる">✕</button>
+          </div>
+          <div class="cut-pick-f">
+            <input id="cutPickFilter" type="text" placeholder="手法を名前で絞り込み" aria-label="手法を名前で絞り込み">
+            <div id="cutPickTags" class="cut-pick-tags"></div>
+          </div>
         </div>
         <div id="cutPickGrid" class="tech-grid checks"></div>
       </div>
@@ -172,6 +187,18 @@
           </div>
           <label class="check center-free"><input id="eCenter" class="center-toggle" type="checkbox"><span>中央を空ける（キャラクター用）<small>中央にキャラクターなどを重ねる前提で、文字と演出を横長の画面では左右、縦長の画面では上下に、行ごとに交互に置きます。背景と画面効果は全体のままです（プレビューには空ける範囲を点線で表示）</small></span></label>
           <label class="row center-dir" hidden>縦長のとき<select class="centerDirSel" aria-label="縦長の画面での分け方"><option value="tb">上下に分ける</option><option value="lr">左右に分ける</option></select></label>
+          <div class="ref-box">
+            <div class="row wrap" style="gap:6px">
+              <label class="file small" title="キャラクター立ち絵や背景動画・画像をプレビューだけに重ねて配置を確認します（書き出す動画・画像には入りません）">下敷き画像・動画<input class="ref-file" type="file" accept="image/*,video/*"></label>
+              <span class="ref-name muted mono">確認用（書き出しには入りません）</span>
+              <button type="button" class="ghost small ref-clear" hidden aria-label="下敷きを消す">✕</button>
+            </div>
+            <div class="row wrap ref-opts" hidden style="gap:8px;margin-top:6px">
+              <label class="row" style="gap:4px"><input type="checkbox" class="ref-show" checked> 表示</label>
+              <select class="ref-mode" aria-label="下敷きの重ね方"><option value="back">後ろに敷く（透過確認）</option><option value="front">手前に重ねる（立ち絵確認）</option></select>
+              <label class="row" style="gap:4px">濃さ<input type="range" class="ref-alpha" min="10" max="100" value="75" aria-label="下敷きの不透明度"></label>
+            </div>
+          </div>
           <div class="rng-row"><span class="rng-lab">書き出す範囲</span><select class="rngFrom" aria-label="書き出す範囲の最初の行"></select><span class="muted">〜</span><select class="rngTo" aria-label="書き出す範囲の最後の行"></select><span class="rngInfo muted mono"></span></div>
           <div class="outbtns"><button id="eMP4" class="primary">MP4 を書き出す</button><button id="eMP4File" class="ghost mp4file" hidden title="保存先のファイルを先に選び、そこへ直接書き込みます。長い曲・1080p 以上でブラウザのメモリが足りずに失敗するときに使ってください（Chrome / Edge）">大きな動画用（ファイルに直接保存）</button><button id="eLRC" class="ghost" title="各行の開始時刻を付けた歌詞（.lrc）を書き出します。書き出す範囲を選んでいるときは、その行だけを動画の頭からの時刻で書き出します">LRC を書き出す</button></div>
           <div class="outbtns out-png"><button id="ePNG" class="ghost">連番PNG（ZIP）</button><button id="ePNGA" class="ghost">透過PNG（ZIP・背景なし）</button><button id="ePNGL" class="ghost" title="後景（背景のグラフィックと歌詞の後ろの装飾）と前景（歌詞とその装飾・ゴースト）を、別々のフォルダ（back / front）に透過PNGで書き出します。画面全体の演出は両方にかかるので、前景を後景の上に重ねると通常の見た目になります">透過PNG 前景／後景（ZIP）</button></div>
@@ -298,6 +325,24 @@
         <p class="note key-note">グリーンバック／ブラックバックにすると、白い文字と演出だけを単色の背景の上に描きます（背景の模様・紙の質感・粒子・周辺減光は入りません）。プレビューにもそのまま反映されます。グリーンバックは動画編集ソフトのクロマキーで、ブラックバックは「スクリーン」合成や輝度キーで抜いて、別の映像の上に重ねられます。</p>
         <label class="check center-free"><input id="outCenter" class="center-toggle" type="checkbox"><span>中央を空ける（キャラクター用）<small>中央にキャラクターなどを重ねる前提で、文字と演出を横長の画面では左右、縦長の画面では上下に、行ごとに交互に置きます。背景と画面効果は全体のままです（プレビューには空ける範囲を点線で表示）</small></span></label>
           <label class="row center-dir" hidden>縦長のとき<select class="centerDirSel" aria-label="縦長の画面での分け方"><option value="tb">上下に分ける</option><option value="lr">左右に分ける</option></select></label>
+        <div class="ref-box">
+          <div class="row wrap" style="gap:6px">
+            <label class="file small" title="キャラクター立ち絵や背景動画・画像をプレビューだけに重ねて配置を確認します（書き出す動画・画像には入りません）">下敷き画像・動画<input class="ref-file" type="file" accept="image/*,video/*"></label>
+            <span class="ref-name muted mono">確認用（書き出しには入りません）</span>
+            <button type="button" class="ghost small ref-clear" hidden aria-label="下敷きを消す">✕</button>
+          </div>
+          <div class="row wrap ref-opts" hidden style="gap:8px;margin-top:6px">
+            <label class="row" style="gap:4px"><input type="checkbox" class="ref-show" checked> 表示</label>
+            <select class="ref-mode" aria-label="下敷きの重ね方"><option value="back">後ろに敷く（透過確認）</option><option value="front">手前に重ねる（立ち絵確認）</option></select>
+            <label class="row" style="gap:4px">濃さ<input type="range" class="ref-alpha" min="10" max="100" value="75" aria-label="下敷きの不透明度"></label>
+          </div>
+        </div>
+        <div class="fields" style="margin-top:10px">
+          <label class="field">末尾の余韻(秒)<input id="outTail" type="number" min="0" max="30" step="0.1"></label>
+          <label class="field">映像フェード(秒)<input id="outFadeV" type="number" min="0" max="15" step="0.1"></label>
+          <label class="field">音声フェード(秒)<input id="outFadeA" type="number" min="0" max="15" step="0.1"></label>
+        </div>
+        <label class="row" style="gap:6px;margin-top:6px"><input id="outTailFixed" type="checkbox"> 最後の歌詞＋余韻で終える</label>
         <label class="row" style="gap:6px;margin-top:10px"><input id="outAudio" type="checkbox" checked> 曲を動画に含める</label>
         <div class="rng-row"><span class="rng-lab">書き出す範囲</span><select class="rngFrom" aria-label="書き出す範囲の最初の行"></select><span class="muted">〜</span><select class="rngTo" aria-label="書き出す範囲の最後の行"></select><span class="rngInfo muted mono"></span></div>
         <div class="outbtns">
